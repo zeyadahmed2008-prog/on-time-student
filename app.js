@@ -58,7 +58,8 @@ function messageState(a, p = plan()) {
   const m = state.messages[a.id];
   if (!m || !m.text) return "todo";
   if (m.facts !== factKey(factFor(a, p))) return "old";
-  return m.ready ? "ready" : "draft";
+  // Approval counts only while the message still passes every check.
+  return m.ready && checkMessage(m.text, factFor(a, p)).every(c => c.ok) ? "ready" : "draft";
 }
 const MESSAGE_LABELS = { todo: ["Message needed", "warn"], old: ["Time changed, rewrite", "bad"], draft: ["Draft", "info"], ready: ["Message ready", "ok"], rebook: ["Past closing, rebook", "bad"] };
 
@@ -273,6 +274,7 @@ function messagesScreen() {
 function editor(a, p) {
   const id = a.id, fact = factFor(a, p), key = factKey(fact), old = messageState(a, p) === "old";
   let m = state.messages[id]; if (!m || old) m = { text: "", facts: key, source: "", edited: false, ready: false };
+  if (m.ready && messageState(a, p) !== "ready") m.ready = false;
   const note = h("div", { id: "note", role: "alert" }), results = h("div", { id: "results" }), source = h("p", { id: "source" });
   const keep = () => { state.messages[id] = m; save(); };
   const readBox = h("input", { type: "checkbox", id: "readit", onchange: () => refresh() }); readBox.checked = m.ready;
@@ -287,7 +289,7 @@ function editor(a, p) {
     results.replaceChildren(...(!has ? [] : [bad.length ? h("div", { class: "result bad" }, h("h3", {}, `${bad.length} ${bad.length === 1 ? "problem" : "problems"} to fix`), h("ul", { class: "checks" }, bad.map(row))) : h("div", { class: "result good" }, h("h3", {}, icon("check"), "All checks passed"), h("p", {}, "The app compares facts. Only you can judge the meaning.")),
       h("details", {}, h("summary", {}, `See all ${r.length} checks`), h("ul", { class: "checks" }, r.map(row)))]));
     source.className = "source " + (m.source === "ai" ? "ai" : "");
-    source.replaceChildren(...(!has ? [] : m.source === "ai" ? [icon("spark"), `AI generated${m.edited ? ", then edited" : ""}. Check it against the schedule.`] : [m.source === "template" ? `Fixed template, not AI${m.edited ? ", then edited" : ""}` : "Written by you"]));
+    source.replaceChildren(...(!has ? [] : m.source === "ai" ? [icon("spark"), `AI generated${m.edited ? ", then edited" : ""}. Check it against the schedule.`] : [m.source === "file" ? "From a saved copy. Read it again before approving." : m.source === "template" ? `Fixed template, not AI${m.edited ? ", then edited" : ""}` : "Written by you"]));
     readyBtn.disabled = m.ready || !(has && readBox.checked && !bad.length); readyBtn.lastChild.textContent = m.ready ? "Approved" : "Approve message";
     copyBtn.hidden = !m.ready; wrongBtn.hidden = m.source !== "ai";
   }
@@ -354,7 +356,11 @@ function settingsScreen() {
   const has = !!read(KEY_STORE);
   const file = h("input", { id: "file", type: "file", accept: "application/json,.json", class: "sr", "aria-label": "Open a saved copy", onchange: async () => {
     let s = null; try { s = cleanState(JSON.parse(await file.files[0].text())); } catch { /* not a valid copy */ }
-    if (!s) { toast("That file is not a valid ON-TIME copy. Nothing was changed.", "bad"); file.value = ""; } else change("The saved copy is open.", () => { state = s; }); } });
+    if (!s) { toast("That file is not a valid ON-TIME copy. Nothing was changed.", "bad"); file.value = ""; } else {
+      // A file cannot approve a message. The student must read and approve each one again.
+      for (const m of Object.values(s.messages)) { m.ready = false; if (m.source !== "ai") m.source = "file"; }
+      change("The saved copy is open. Approve its messages again.", () => { state = s; });
+    } } });
   return [
     head("Settings", "Everything here is stored in this browser only."),
     h("form", { class: "card stack", onsubmit: e => { e.preventDefault(); const k = key.value.trim(), m = model.value.trim();

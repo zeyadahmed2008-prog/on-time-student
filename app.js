@@ -33,20 +33,23 @@ function findTimes(message) {
   for (const m of text.matchAll(pattern)) {
     if (m[2] === undefined && !m[3]) continue;      // a plain number, not a time
     const h = Number(m[1]), min = Number(m[2] || 0);
-    if (h > 23 || min > 59) { found.push({ text: m[0].trim(), options: [] }); continue; }
+    if (h > 23 || min > 59) { found.push({ text: m[0].trim(), options: [], before: "" }); continue; }
     const s = (m[3] || "").toLowerCase();
     let options;
     if (!s) options = h < 12 ? [h * 60 + min, (h + 12) * 60 + min] : [h * 60 + min, (h % 12) * 60 + min];
     else if (s.startsWith("a") || s.startsWith("ص")) options = [(h % 12) * 60 + min];
     else options = [(h % 12 + 12) * 60 + min];
-    found.push({ text: m[0].trim(), options });
+    found.push({ text: m[0].trim(), options, before: text.slice(0, m.index) });
   }
   return found;
 }
 
 // Finds lengths of time such as "30 minutes", "1 hour" or "1 hour and 15 minutes".
 function findDurations(message) {
-  const text = toLatinDigits(message);
+  let text = toLatinDigits(message);
+  // "twenty minutes" becomes "20 minutes". Longest words first, so "twenty-five" is not read as "five".
+  for (const w of Object.keys(NUMBER_WORDS).sort((a, b) => b.length - a.length))
+    text = text.replace(new RegExp("(^|[^\\p{L}-])" + w.replace("-", "[- ]") + "(?=[\\s-]+(?:minute|min|دقيقة|دقائق))", "giu"), "$1" + NUMBER_WORDS[w]);
   const pattern = /(\d+)\s*(?:hours?|hrs?|ساعة|ساعات)(?:\s*(?:and|و)?\s*(\d+)\s*(?:minutes?|mins?|دقيقة|دقائق))?|(\d+)[\s-]*(?:minutes?|mins?|دقيقة|دقائق)/gi;
   return [...text.matchAll(pattern)].map(m => m[3] ? Number(m[3]) : Number(m[1]) * 60 + Number(m[2] || 0));
 }
@@ -62,6 +65,10 @@ function containsWord(message, words) {
     ? new RegExp("\\b" + w + "s?\\b").test(text)
     : text.includes(w));
 }
+
+// The words just before a time tell us if it is meant as the old time or the arrival time.
+const OLD_BEFORE = /(?:\b(?:was|were|instead of|original(?:ly)?(?: appointment)?(?: time)?(?: was| is)?)(?: originally)?(?: scheduled| booked| set)?(?: for| at)?|(?:كان|كانت|بدل[اًا]* من|الأصلي)(?: موعدك[مي]?)?(?: الأصلي)?(?: محدد[اًا]*)?(?: في)?(?: تمام)?(?: الساعة)?)\s*:?\s*$/i;
+const COME_BEFORE = /(?:\b(?:arrive|come|be here|new (?:arrival )?time(?: is)?)(?: to the clinic| to clinic \d)?(?: at| by)?|(?:الحضور|الوصول|تعال|احضر|موعدك الجديد(?: هو)?)(?: إلى العيادة)?(?: في)?(?: تمام)?(?: الساعة)?)\s*:?\s*$/i;
 
 /* THE CHECKER. Compares a message with the appointment record.
    fact = { clinic, time, delay, newTime, lang }. Returns a list of { ok, label, detail }. */
@@ -79,6 +86,10 @@ function checkMessage(message, fact) {
   const wrong = times.filter(t => !t.options.includes(fact.newTime) && !t.options.includes(fact.time));
   add(!wrong.length, "No other times", wrong.length ? `"${wrong[0].text}" is not in the record.`
     : "Only times from the record are used.");
+
+  const swapped = times.find(t => (t.options.includes(fact.newTime) && OLD_BEFORE.test(t.before))
+    || (t.options.includes(fact.time) && !t.options.includes(fact.newTime) && COME_BEFORE.test(t.before)));
+  add(!swapped, "Old and new time", swapped ? `"${swapped.text}" is used the wrong way round.` : "No swapped times found.");
 
   const badLength = findDurations(text).find(d => d !== fact.delay);
   add(badLength === undefined, "Delay length", badLength === undefined ? "No wrong number of minutes found."
@@ -349,10 +360,7 @@ function messageScreen() {
     let failure = "";
     try {
       const answer = await askGemini(buildPrompt(fact));
-      const checks = checkMessage(answer.text, fact);
-      const entry = { logId: Date.now(), at: new Date().toLocaleString("en-GB"), id, fact, model: answer.model, answer: answer.text,
-        problems: checks.filter(c => !c.ok).map(c => `${c.label}: ${c.detail}`), flagged: false, verdict: "", correction: "" };
-      state.aiLog.push(entry); save();
+      const entry = addToLog(id, fact, answer);
       // If the delay changed while waiting, the answer is out of date: keep it in the log only.
       if (state.delays[id] !== fact.delay) failure = "The delay changed while the AI was writing. Ask again.";
       else {
@@ -381,6 +389,41 @@ function messageScreen() {
   return view;
 }
 
+// Asks for the ten fixed requests one by one. If it stops, pressing again continues from there.
+const PAUSE = 7000;       // free keys allow only a few requests a minute
+let tenStatus = "";
+const tenLeft = () => TEN_CHECKS.filter((_, i) => !state.aiLog.some(x => x.set === i + 1)).length;
+async function runTen() {
+  if (busy) return;
+  const show = text => { tenStatus = text; const el = document.getElementById("ten-status"); if (el) el.textContent = text; };
+  if (!read(KEY_STORE)) return show("Add your Gemini key on the About screen first. No answers were made up.");
+  if (!navigator.onLine) return show("You are offline. The AI needs an internet connection.");
+  busy = true; render();
+  const log = state.aiLog;                          // if the app is reset meanwhile, stop
+  try {
+    for (const [i, [id, delay]] of TEN_CHECKS.entries()) {
+      if (log.some(x => x.set === i + 1)) continue;
+      show(`Asking ${i + 1} of 10. Keep this page open.`);
+      const a = appt(id), fact = { clinic: a.clinic, time: a.time, delay, newTime: a.time + delay, lang: a.lang };
+      const answer = await askGemini(buildPrompt(fact));
+      if (state.aiLog !== log) { show(""); break; }
+      addToLog(id, fact, answer, i + 1);
+      if (current() === "log") render();
+      if (tenLeft()) await new Promise(r => setTimeout(r, PAUSE));
+      if (state.aiLog !== log) { show(""); break; }
+    }
+    if (state.aiLog === log) show("All ten answers are here. Read each one and choose a verdict.");
+  } catch (e) { show(`Stopped: ${e.message} Answers so far are saved. Press the button to continue.`); }
+  busy = false; say(tenStatus);
+  if (current() === "log" || current() === "message") render();
+}
+function addToLog(id, fact, answer, set) {
+  const entry = { logId: Date.now(), at: new Date().toLocaleString("en-GB"), id, fact, model: answer.model, answer: answer.text, set,
+    problems: checkMessage(answer.text, fact).filter(c => !c.ok).map(c => `${c.label}: ${c.detail}`), flagged: false, verdict: "", correction: "" };
+  state.aiLog.push(entry); save();
+  return entry;
+}
+
 // Markdown table for the AI-CHECK document.
 function logAsText() {
   const clean = s => String(s).replace(/\|/g, "/").replace(/\s*\n\s*/g, " ");
@@ -399,8 +442,12 @@ function logScreen() {
   const out = h("textarea", { id: "export", rows: 6, readonly: true, hidden: true, "aria-label": "AI log as a table" });
   return [
     h("h1", {}, "AI log"), summary, h("p", {}, `${log.length} AI answers, ${log.filter(x => x.flagged).length} flagged as wrong.`),
+    h("section", { class: "card" }, h("h2", {}, "The 10 accuracy checks"),
+      h("p", {}, "Ten fixed requests, chosen before any answer was seen. This takes about two minutes and uses your key."),
+      h("button", { id: "ten", disabled: busy || !tenLeft(), onclick: runTen }, tenLeft() ? "Run the 10 checks" : "All 10 are done"),
+      h("p", { id: "ten-status", role: "status" }, tenStatus)),
     !log.length ? h("p", { class: "empty" }, "No AI answers yet. Report a delay, then ask the AI to write a message.") : null,
-    ...log.map((x, i) => h("article", { class: "card" }, h("h2", {}, `Answer ${i + 1}: ${x.id}${x.flagged ? " (flagged)" : ""}`),
+    ...log.map((x, i) => h("article", { class: "card" }, h("h2", {}, `${x.set ? `Check ${x.set} of 10` : `Answer ${i + 1}`}: ${x.id}${x.flagged ? " (flagged)" : ""}`),
       h("p", { class: "source ai" }, `AI generated (${x.model}), ${x.at}`),
       h("p", { class: "hint" }, `Record: Clinic ${x.fact.clinic}, was ${formatTime(x.fact.time)}, ${x.fact.delay} min late, new time ${formatTime(x.fact.newTime)}, ${LANGUAGES[x.fact.lang]}`),
       h("blockquote", { dir: "auto" }, x.answer),
@@ -438,7 +485,7 @@ function aboutScreen() {
         h("button", { type: "button", class: "quiet", onclick: () => { store(KEY_STORE, ""); status.textContent = "Key removed."; } }, "Remove key"))),
     h("section", { class: "card" }, h("h2", {}, "Start again"), h("p", {}, "Clears delays, messages and the AI log. Copy the AI log first if you need it. Your key stays."),
       h("button", { class: "danger", id: "reset", onclick: () => confirmBox.replaceChildren(h("p", {}, "Clear everything?"), h("div", { class: "row" },
-        h("button", { class: "danger", id: "reset-yes", onclick: () => { state = emptyState(); save(); go("today"); say("Everything was cleared."); } }, "Yes, clear it"),
+        h("button", { class: "danger", id: "reset-yes", onclick: () => { state = emptyState(); tenStatus = ""; save(); go("today"); say("Everything was cleared."); } }, "Yes, clear it"),
         h("button", { class: "quiet", onclick: () => confirmBox.replaceChildren() }, "Keep it"))) }, "Reset the app"), confirmBox)
   ];
 }

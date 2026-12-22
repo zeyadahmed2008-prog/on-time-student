@@ -17,6 +17,18 @@ const APPOINTMENTS = [
 
 const LANGUAGES = { en: "English", ar: "Arabic" };
 
+// The ten AI requests for our accuracy check, fixed before any answer was seen: [patient, delay].
+const TEN_CHECKS = [["P-01", 40], ["P-02", 40], ["P-03", 40], ["P-04", 40], ["P-05", 75],
+  ["P-06", 75], ["P-07", 75], ["P-08", 25], ["P-09", 25], ["P-10", 25]];
+
+// Delay lengths written as words, so the checker can read them.
+const NUMBER_WORDS = {
+  five: 5, ten: 10, fifteen: 15, twenty: 20, "twenty-five": 25, thirty: 30, "thirty-five": 35, forty: 40, "forty-five": 45,
+  fifty: 50, "fifty-five": 55, sixty: 60, "seventy-five": 75, ninety: 90,
+  "خمس": 5, "عشر": 10, "عشرين": 20, "عشرون": 20, "ثلاثين": 30, "ثلاثون": 30, "أربعين": 40, "أربعون": 40,
+  "خمسين": 50, "خمسون": 50, "ستين": 60, "ستون": 60, "تسعين": 90, "تسعون": 90
+};
+
 // Words that suggest the message is giving medical advice. The checker looks for these.
 const MEDICAL_WORDS = [
   "medicine", "medication", "painkiller", "antibiotic", "ibuprofen", "paracetamol", "aspirin",
